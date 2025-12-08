@@ -1,156 +1,216 @@
 #include "hw.h"
 #include "util.h"
 #include "config.h"
-#include "regs.h"
-
+#include "logic.h"
 #include <stdio.h>
 #include <stdlib.h>
-#include <stdint.h>
 #include <stdbool.h>
 
-#if defined(_WIN32)
-  #include <windows.h>
-#else
-  #include <unistd.h>
-  #include <fcntl.h>
-  #include <sys/mman.h>
+#ifdef HW_BUILD
+// Low-level FPGA access (JP1, LEDs, keys, etc.)
+#include "peripheral/hw_fpga.h"
 #endif
 
-// ---------------- Shared state ----------------
-static hw_cfg_t G = {0};
+// ---------------------------------------------------------------------
+// Shared config / state
+// ---------------------------------------------------------------------
 
-#if defined(HW_BUILD)
-// ---------- Real hardware backing (HPS /dev/mem) ----------
-static int      g_fd = -1;
-static void*    g_virt = NULL;
-static size_t   g_span = 0x20000; // generous window; adjust if desired
+static hw_cfg_t g_cfg;
 
-static inline volatile uint32_t* hw_ptr(uint32_t off) {
-  return (volatile uint32_t*)((uint8_t*)g_virt + off);
-}
-
-static inline void hw_write(uint32_t off, uint32_t v) {
-  *hw_ptr(off) = v;
-}
-
-static inline uint32_t hw_read(uint32_t off) {
-  return *hw_ptr(off);
-}
-#endif
-
-// ----------------------------------------------------------
-// Init
-// ----------------------------------------------------------
-bool hw_init(const hw_cfg_t *cfg) {
-  G = *cfg;
-  if (G.seed == 0) G.seed = 1;
-
-#if defined(SIMULATION)
-  srand((unsigned)G.seed);
-  return true;
-
-#elif defined(HW_BUILD)
-  // Map the reaction IP region under the Lightweight bridge.
-  // NOTE: We’ll validate REACT_BASE after we build the FPGA system.
-  g_fd = open("/dev/mem", O_RDWR | O_SYNC);
-  if (g_fd < 0) { perror("open(/dev/mem)"); return false; }
-
-  g_virt = mmap(NULL, g_span, PROT_READ | PROT_WRITE, MAP_SHARED, g_fd, REACT_BASE);
-  if (g_virt == MAP_FAILED) { perror("mmap"); g_virt = NULL; return false; }
-
-  // One-time configuration of registers
-  hw_write(REG_SEED,        G.seed | 1u);
-  hw_write(REG_DEBOUNCE_US, G.debounce_us);
-  hw_write(REG_DELAY_MS,    DEFAULT_MIN_DELAY_MS);  // fallback delay if PRNG disabled
-
-  // Optional quick probe (not mandatory): read STATUS once
-  (void)hw_read(REG_STATUS);
-  return true;
-#else
-  // Neither SIMULATION nor HW_BUILD defined — nothing to do.
-  return false;
-#endif
-}
-
-// ----------------------------------------------------------
-// Single trial
-// ----------------------------------------------------------
-hw_status_t hw_run_trial(void) {
-  hw_status_t out = {0};
-
-#if defined(SIMULATION)
-  out.flags |= HWF_ARMED;
-  printf("[SIM] Armed. Waiting for random delay (%u..%u ms)...\n",
-         G.min_delay_ms, G.max_delay_ms);
-
-  uint32_t delay = util_rand_range(G.min_delay_ms, G.max_delay_ms);
-  util_sleep_ms(delay);
-
-  out.flags |= HWF_CUE_ON;
-  puts(">>> CUE! (press Enter) <<<");
-
-  uint64_t t0 = util_now_ms();
-  int c; while ((c = getchar()) != '\n' && c != EOF) { /* flush */ }
-  uint64_t t1 = util_now_ms();
-
-  // Rare simulated false start
-  if (delay < (DEFAULT_MIN_DELAY_MS + 50) && (rand() % 10) == 0) {
-    out.flags |= HWF_FALSE_START;
-    puts("[SIM] False start detected.");
-  } else {
-    out.flags |= HWF_RESULT_READY;
-    out.result_ms = (uint32_t)(t1 - t0);
-    printf("[SIM] Reaction = %u ms\n", out.result_ms);
-  }
-  return out;
-
-#elif defined(HW_BUILD)
-  // Hardware sequence:
-  // 1) CTRL: start | enable_prng
-  // 2) Poll STATUS for RESULT_READY or FALSE_START
-  // 3) Read RESULT_MS
-  out.flags |= HWF_ARMED;
-  hw_write(REG_SEED, G.seed | 1u); // (refresh allowed)
-  hw_write(REG_CTRL, (1u<<0) | (1u<<2)); // start + enable_prng
-
-  // brief user hint via console
-  puts("[HW] Trial started. Wait for visual cue on board, then press KEY0...");
-
-  // Simple polling loop
-  for (;;) {
-    uint32_t st = hw_read(REG_STATUS);
-
-    if (st & (1u<<1)) out.flags |= HWF_CUE_ON; // cue_on (optional)
-
-    if (st & (1u<<3)) {
-      out.flags |= HWF_FALSE_START;
-      puts("[HW] False start.");
-      break;
-    }
-    if (st & (1u<<2)) {
-      out.flags |= HWF_RESULT_READY;
-      out.result_ms = hw_read(REG_RESULT_MS);
-      printf("[HW] Reaction = %u ms\n", out.result_ms);
-      break;
-    }
-    usleep(1000); // 1 ms poll
-  }
-
-  // Clear for next round (CTRL bit1 = clear)
-  hw_write(REG_CTRL, (1u<<1) | (1u<<2)); // clear + keep PRNG enabled
-  return out;
-
-#else
-  // No build mode
-  return out;
-#endif
-}
-
-// ----------------------------------------------------------
-// Speed band (bit-logic example)
-// ----------------------------------------------------------
+// Speed bands for LEDs (same as before)
 uint32_t hw_speed_band(uint32_t ms) {
-  if (ms <= FAST_MS) return 0x1u;
-  if (ms <= OK_MS)   return 0x2u;
-  return 0x4u;
+    if (ms <= FAST_MS) return 0x1u;   // LED0 = FAST
+    if (ms <= OK_MS)   return 0x2u;   // LED1 = OK
+    return 0x4u;                      // LED2 = SLOW
+}
+
+#ifdef HW_BUILD
+// Show a reaction time (ms) on HEX0..HEX5 via JP1 → GPIO → bcd_7segment
+static void hw_show_result_on_hex(uint32_t ms)
+{
+    // value is clamped to 0..999999 inside hwfpga_write_bcd_gpio
+    hwfpga_write_bcd_gpio(ms);
+}
+#endif
+
+bool hw_init(const hw_cfg_t *cfg) {
+    g_cfg = *cfg;
+
+#if defined(SIMULATION)
+    // Simulation: seed RNG and we're done
+    if (g_cfg.seed)
+        srand(g_cfg.seed);
+    else
+        srand(1234u);
+    return true;
+#else
+    // Hardware build: open /dev/mem and seed RNG
+    if (g_cfg.seed)
+        srand(g_cfg.seed);
+    else
+        srand(1234u);
+
+    if (!hwfpga_open()) {
+        fprintf(stderr, "hw_init: failed to open FPGA bridge (/dev/mem).\n");
+        return false;
+    }
+
+    // Clear LEDs and HEX at startup
+    hwfpga_write_leds(0);
+    // Clear JP1-driven 7-segment displays
+    hwfpga_write_bcd_gpio(0);
+
+    return true;
+#endif
+}
+
+// ---------------------------------------------------------------------
+// Helpers for hardware buttons
+// ---------------------------------------------------------------------
+
+#if !defined(SIMULATION)
+
+// NOTE: In your top-level Verilog you did:
+//   .pushbuttons_export (~KEY[3:0])
+// So inside the FPGA/HPS, a '1' bit means "button is PRESSED".
+#define KEY_REACT_MASK (1u << 0)  // KEY0 -> reaction
+#define KEY_START_MASK (1u << 3)  // KEY3 -> start/arm
+
+// Simple debounced wait for a specific key press (rising edge in PIO)
+static void wait_for_key_press_mask(uint32_t mask, uint32_t debounce_us)
+{
+    // Wait until button is released (safety)
+    while (hwfpga_read_keys() & mask) {
+        // already pressed, wait until user lets go
+    }
+
+    // Now wait for press
+    for (;;) {
+        uint32_t keys = hwfpga_read_keys();
+        if (keys & mask) {
+            // Basic debounce: wait a bit and re-check
+            if (debounce_us) {
+                util_sleep_ms(debounce_us / 1000u);
+            }
+            if (hwfpga_read_keys() & mask) {
+                break;  // confirmed press
+            }
+        }
+    }
+
+    // Optional: wait for release so we only see one press
+    while (hwfpga_read_keys() & mask) {
+        // wait for user to let go
+    }
+}
+
+#endif  // !SIMULATION
+
+// ---------------------------------------------------------------------
+// Run one trial
+// ---------------------------------------------------------------------
+
+hw_status_t hw_run_trial(void)
+{
+    hw_status_t st = {0};
+    st.flags = 0;
+    st.result_ms = 0;
+
+#if defined(SIMULATION)
+
+    // ---------------- SIMULATION MODE (keyboard / Enter) ----------------
+    puts("[SIM] Press Enter to arm the trial...");
+    int ch;
+    do {
+        ch = getchar();
+    } while (ch != '\n' && ch != '\r');
+
+    // Random delay before cue
+    uint32_t delay_ms = util_rand_range(g_cfg.min_delay_ms, g_cfg.max_delay_ms);
+    printf("[SIM] Armed. Waiting for random delay (%u..%u ms)...\n",
+           g_cfg.min_delay_ms, g_cfg.max_delay_ms);
+    util_sleep_ms(delay_ms);
+
+    puts(">>> CUE! (press Enter) <<<");
+    uint64_t t0 = util_now_ms();
+
+    // Reaction: wait for Enter again
+    do {
+        ch = getchar();
+    } while (ch != '\n' && ch != '\r');
+
+    uint64_t t1 = util_now_ms();
+    st.flags |= HWF_RESULT_READY;
+    st.result_ms = (uint32_t)(t1 - t0);
+
+    return st;
+
+#else
+    // ---------------- HARDWARE MODE (KEY3 start, KEY0 react) ----------------
+
+    printf("[HPS] Press KEY3 to start the trial.\n");
+    fflush(stdout);
+
+    // 1) User presses KEY3 when ready
+    wait_for_key_press_mask(KEY_START_MASK, g_cfg.debounce_us);
+
+    // 2) Random delay before cue
+    uint32_t delay_ms = util_rand_range(g_cfg.min_delay_ms, g_cfg.max_delay_ms);
+    printf("[HPS] Armed. Waiting for random delay (%u..%u ms)...\n",
+           g_cfg.min_delay_ms, g_cfg.max_delay_ms);
+    fflush(stdout);
+
+    uint64_t start_wait = util_now_ms();
+    uint64_t end_wait   = start_wait + delay_ms;
+
+    bool false_start = false;
+
+    // During the random wait, if the user presses KEY0, treat as false start
+    while (util_now_ms() < end_wait) {
+        if (hwfpga_read_keys() & KEY_REACT_MASK) {
+            false_start = true;
+            break;
+        }
+    }
+
+    if (false_start) {
+        printf("[HPS] FALSE START (KEY0 pressed before cue).\n");
+        fflush(stdout);
+        st.flags |= HWF_FALSE_START;
+        st.result_ms = 0;
+        // Small visual indicator on LEDs
+        hwfpga_write_leds(0x200u); // some pattern
+        util_sleep_ms(500);
+        hwfpga_write_leds(0);
+
+#ifdef HW_BUILD
+        // Clear the displays on false start
+        hwfpga_write_bcd_gpio(0);
+#endif
+        return st;
+    }
+
+    // 3) CUE: turn on LED0 and start timer
+    printf(">>> CUE! Press KEY0 now! <<<\n");
+    fflush(stdout);
+    hwfpga_write_leds(0x001u);   // LED0 ON as the cue
+
+    uint64_t t0 = util_now_ms();
+
+    // 4) Wait for KEY0 press for reaction
+    wait_for_key_press_mask(KEY_REACT_MASK, g_cfg.debounce_us);
+    uint64_t t1 = util_now_ms();
+
+    hwfpga_write_leds(0);        // turn LEDs off after reaction
+
+    st.flags |= HWF_RESULT_READY;
+    st.result_ms = (uint32_t)(t1 - t0);
+
+#ifdef HW_BUILD
+    // NEW: show the measured reaction time on HEX0..HEX5
+    hw_show_result_on_hex(st.result_ms);
+#endif
+
+    return st;
+#endif
 }

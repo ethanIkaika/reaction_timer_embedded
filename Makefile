@@ -1,41 +1,53 @@
-# reaction-timer / Makefile  (Option 1: always build with hw_fpga.c)
+# =========================================================
+# reaction_timer / Makefile
+# =========================================================
 
 APP      := reaction_timer
-CC       := gcc
 
-CFLAGS   := -std=c11 -O2 -Wall -Wextra -Wpedantic
-INCLUDES := -Iinclude -Iinclude/peripheral
+CC       ?= gcc
 
-# App sources
-SRC      := src/main.c src/hw.c src/logic.c src/util.c
-# FPGA peripheral layer (always compiled/linked)
-HW_SRC   := src/hw_fpga.c
+CFLAGS   := -std=gnu99 -O2 -Wall -Wextra
+INCLUDES := -Iinclude -Iinclude/peripheral -Ilib
+LIBS     := -lrt          # <-- for clock_gettime on the DE10 image
+
+SRC      := src/main.c \
+            src/hw.c \
+            src/logic.c \
+            src/util.c \
+            src/hw_fpga.c
 
 BIN      := $(APP)
 
-.PHONY: all sim run clean run_hps
+.PHONY: all sim run clean hps run_hps
 
-# Default target
+# ---------------------------------------------------------
+# Default target: build simulation version (desktop)
+# ---------------------------------------------------------
 all: sim
 
-# -------------------------------
-# Desktop simulation (adds -DSIMULATION)
-# -------------------------------
+# ---------------------------------------------------------
+# Simulation build (runs on your PC/WSL, no /dev/mem)
+# ---------------------------------------------------------
 sim: CFLAGS += -DSIMULATION
 sim: $(BIN)
 
-# Build the binary (link hw_fpga.c too)
-$(BIN): $(SRC) $(HW_SRC)
-	$(CC) $(CFLAGS) $(INCLUDES) $^ -o $@
+$(BIN): $(SRC)
+	$(CC) $(CFLAGS) $(INCLUDES) $^ -o $@ $(LIBS)
 
-# Quick run on desktop
 run: sim
 	./$(BIN) --trials 3 --debounce_us 12000 --seed 123
 
-# Run with sudo (useful on the HPS when /dev/mem is needed)
-run_hps: sim
-	sudo ./$(BIN) --trials 3 --debounce_us 12000
+# ---------------------------------------------------------
+# HPS build (runs on DE10 HPS with /dev/mem)
+# ---------------------------------------------------------
+hps: CFLAGS += -DHW_BUILD
+hps: $(BIN)
 
-# Clean
+run_hps: hps
+	sudo ./$(BIN) --trials 3 --debounce_us 10000
+
+# ---------------------------------------------------------
+# Cleanup
+# ---------------------------------------------------------
 clean:
 	rm -f $(BIN)

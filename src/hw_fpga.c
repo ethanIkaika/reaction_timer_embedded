@@ -1,27 +1,45 @@
 #define _GNU_SOURCE
+
 #include "peripheral/hw_fpga.h"
+#include "address_map_arm.h"
 
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #include <stdio.h>
-#include <string.h>
+#include <stdint.h>
 
-/* -----------------------------------------------------------
- * Internal state: /dev/mem fd and mapped LW bridge pointer
- * --------------------------------------------------------- */
-static int                 g_fd = -1;
-static volatile uint8_t   *g_lw = NULL;
+// ---------------------------------------------------------------------
+// Internal state: /dev/mem file descriptor and LW bridge mapping
+// ---------------------------------------------------------------------
 
-static inline volatile uint32_t* reg32(unsigned int ofs) {
-    return (volatile uint32_t*)(g_lw + ofs);
+static int               g_fd   = -1;
+static volatile uint8_t *g_lw   = NULL;
+
+static volatile uint32_t *g_ledr    = NULL;
+static volatile uint32_t *g_hex30   = NULL;
+static volatile uint32_t *g_hex54   = NULL;
+static volatile uint32_t *g_sw      = NULL;
+static volatile uint32_t *g_key     = NULL;
+static volatile uint32_t *g_jp1_data = NULL;
+static volatile uint32_t *g_jp1_dir  = NULL;
+
+// helper: map 32-bit register at LW offset
+static inline volatile uint32_t *reg32(uint32_t ofs)
+{
+    return (volatile uint32_t *)(g_lw + ofs);
 }
 
-/* -----------------------------------------------------------
- * Open/close
- * --------------------------------------------------------- */
-bool hwfpga_open(void) {
-    if (g_lw) return true;                 /* already open */
+// ---------------------------------------------------------------------
+// Open / close LW bridge
+// ---------------------------------------------------------------------
+
+bool hwfpga_open(void)
+{
+    if (g_lw) {
+        // already open
+        return true;
+    }
 
     g_fd = open("/dev/mem", O_RDWR | O_SYNC);
     if (g_fd < 0) {
@@ -29,107 +47,116 @@ bool hwfpga_open(void) {
         return false;
     }
 
-    void *map = mmap(NULL, LW_BRIDGE_SPAN,
-                     PROT_READ | PROT_WRITE, MAP_SHARED,
-                     g_fd, (off_t)LW_BRIDGE_BASE);
+    void *map = mmap(NULL,
+                     LW_BRIDGE_SPAN,
+                     PROT_READ | PROT_WRITE,
+                     MAP_SHARED,
+                     g_fd,
+                     LW_BRIDGE_BASE);
     if (map == MAP_FAILED) {
-        perror("mmap(LW_BRIDGE)");
+        perror("mmap LW bridge");
         close(g_fd);
         g_fd = -1;
         return false;
     }
 
-    g_lw = (volatile uint8_t*)map;
+    g_lw        = (volatile uint8_t *)map;
+    g_ledr      = reg32(LEDR_BASE);
+    g_hex30     = reg32(HEX3_HEX0_BASE);
+    g_hex54     = reg32(HEX5_HEX4_BASE);
+    g_sw        = reg32(SW_BASE);
+    g_key       = reg32(KEY_BASE);
+    g_jp1_data  = reg32(JP1_BASE);       // data register
+    g_jp1_dir   = reg32(JP1_BASE + 4);   // direction register
+
+    // Match calculator project: set lower 24 bits of JP1 as outputs
+    if (g_jp1_dir) {
+        *g_jp1_dir = 0x00FFFFFFu;
+    }
+
     return true;
 }
 
-void hwfpga_close(void) {
+void hwfpga_close(void)
+{
     if (g_lw) {
-        munmap((void*)g_lw, LW_BRIDGE_SPAN);
+        munmap((void *)g_lw, LW_BRIDGE_SPAN);
         g_lw = NULL;
     }
     if (g_fd >= 0) {
         close(g_fd);
         g_fd = -1;
     }
+
+    g_ledr = g_hex30 = g_hex54 = g_sw = g_key = g_jp1_data = g_jp1_dir = NULL;
 }
 
-/* -----------------------------------------------------------
- * Basic I/O
- * --------------------------------------------------------- */
-void hwfpga_write_leds(uint32_t value) {
-    if (!g_lw) return;
-    *reg32(OFS_LEDR) = value & 0x3FFu;       /* only 10 bits valid */
+// ---------------------------------------------------------------------
+// Basic helpers (LEDs, switches, keys, old HEX writer)
+// ---------------------------------------------------------------------
+
+void hwfpga_write_leds(uint32_t mask)
+{
+    if (!g_ledr) return;
+    *g_ledr = mask;
 }
 
-uint32_t hwfpga_read_switches(void) {
-    if (!g_lw) return 0;
-    return (*reg32(OFS_SW)) & 0x3FFu;
+uint32_t hwfpga_read_switches(void)
+{
+    if (!g_sw) return 0;
+    return *g_sw;
 }
 
-uint32_t hwfpga_read_keys(void) {
-    if (!g_lw) return 0;
-    return (*reg32(OFS_KEY)) & 0x0Fu;
+uint32_t hwfpga_read_keys(void)
+{
+    if (!g_key) return 0;
+    return *g_key;
 }
 
-/* -----------------------------------------------------------
- * 7-segment helpers
- * --------------------------------------------------------- */
-/* bit layout: a b c d e f g dp  (dp always 0 here) */
-static const uint8_t LUT_7SEG[16] = {
-    /*0*/ 0x3F, /*1*/ 0x06, /*2*/ 0x5B, /*3*/ 0x4F,
-    /*4*/ 0x66, /*5*/ 0x6D, /*6*/ 0x7D, /*7*/ 0x07,
-    /*8*/ 0x7F, /*9*/ 0x6F, /*A*/ 0x77, /*b*/ 0x7C,
-    /*C*/ 0x39, /*d*/ 0x5E, /*E*/ 0x79, /*F*/ 0x71
-};
+// Legacy hex writer using HEX PIOs directly (optional debug)
+void hwfpga_hex_write_number(uint32_t value)
+{
+    if (!g_hex30 || !g_hex54) return;
 
-uint8_t hwfpga_hex_encode_digit(int d) {
-    if (d < 0 || d > 15) return 0x00;
-    return LUT_7SEG[d];
+    *g_hex30 = value & 0x0000FFFFu;
+    *g_hex54 = (value >> 16) & 0x0000FFFFu;
 }
 
-/* digits[0] -> HEX0 ... digits[5] -> HEX5 */
-void hwfpga_hex_write6_bytes(const uint8_t digits[6]) {
-    if (!g_lw) return;
+// ---------------------------------------------------------------------
+// NEW: write decimal value as 6 BCD digits into JP1[23:0]
+//
+// mapping (your Verilog):
+//   GPIO[3:0]   → HEX0 via decoder1
+//   GPIO[7:4]   → HEX1 via decoder2
+//   GPIO[11:8]  → HEX2 via decoder3
+//   GPIO[15:12] → HEX3 via decoder4
+//   GPIO[19:16] → HEX4 via decoder5
+//   GPIO[23:20] → HEX5 via decoder6
+//
+// packed = d0 | (d1<<4) | (d2<<8) | (d3<<12) | (d4<<16) | (d5<<20)
+// ---------------------------------------------------------------------
+void hwfpga_write_bcd_gpio(uint32_t value)
+{
+    if (!g_jp1_data) return;
 
-    /* Pack HEX3..HEX0 into one 32-bit word (byte order: d0..d3) */
-    uint32_t w0 =  ((uint32_t)digits[0])
-                 | ((uint32_t)digits[1] << 8)
-                 | ((uint32_t)digits[2] << 16)
-                 | ((uint32_t)digits[3] << 24);
+    if (value > 999999u)
+        value = 999999u;
 
-    /* Pack HEX5..HEX4 into low half of the next word (byte order: d4,d5) */
-    uint32_t w1 =  ((uint32_t)digits[4])
-                 | ((uint32_t)digits[5] << 8);
+    uint32_t v      = value;
+    uint32_t packed = 0;
+    uint32_t shift  = 0;
 
-    *reg32(OFS_HEX30) = w0;
-    *reg32(OFS_HEX54) = w1;
-}
-
-/* Show a (signed) integer across 6 digits.
- *  - Negative numbers get a dash
- *  - Overflow -> all dashes
- */
-void hwfpga_hex_write_number(int value) {
-    uint8_t d[6] = {0};
-    int negative = (value < 0);
-    unsigned int mag = negative ? (unsigned int)(-value) : (unsigned int)value;
-
-    if (mag == 0) {
-        d[0] = hwfpga_hex_encode_digit(0);
-    } else {
-        int i = 0;
-        while (mag && i < 6) {
-            d[i++] = hwfpga_hex_encode_digit(mag % 10);
-            mag /= 10;
-        }
-        if (negative && i < 6) {
-            d[i++] = 0x40;  /* dash (g segment only) */
-        }
-        if (mag != 0) {     /* overflow -> show dashes */
-            for (int k = 0; k < 6; ++k) d[k] = 0x40;
-        }
+    for (int i = 0; i < 6; ++i) {
+        uint32_t digit = v % 10u;
+        v /= 10u;
+        packed |= (digit & 0xFu) << shift;
+        shift  += 4;
     }
 
-    hwfpga_hex_write6_bytes(d);
+    *g_jp1_data = packed;
+
+    // Optional: mirror some bits to LEDs so you can see activity
+    if (g_ledr) {
+        *g_ledr = packed & 0x3FFu;
+    }
 }
